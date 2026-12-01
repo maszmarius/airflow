@@ -20,6 +20,7 @@ import google.auth
 import jwt
 import pem
 from google.auth.transport.requests import AuthorizedSession
+from sqlalchemy.orm import object_session
 from tenacity import retry, retry_if_result, stop_after_attempt
 
 from airflow.api_fastapi.app import get_auth_manager
@@ -104,12 +105,26 @@ def get_or_register_user(username, email, display_username, google_groups):
         if preregistered_user:
             # User has been preregistered with email address as the username, update the record to set the
             # proper username.
-            user = preregistered_user
+            # find_user_by_username uses a short-lived session via @provide_session, so preregistered_user
+            # is detached. Re-fetch it in appbuilder.sm.session so update_user() and update_user_auth_stat()
+            # operate on a session-bound User instance and can access lazy-loaded relationships (e.g.
+            # groups).
+            if object_session(preregistered_user) is not appbuilder.sm.session:
+                user = appbuilder.sm.session.get(
+                    appbuilder.sm.user_model, preregistered_user.id, populate_existing=True
+                )
+            else:
+                user = preregistered_user
+
+            if not user:
+                return None
+
             user.username = username
             update_result = appbuilder.sm.update_user(user)
 
             # We fail the login if we cannot update user record with the proper username.
             if not update_result:
+                appbuilder.sm.session.rollback()
                 return None
         else:
             try:

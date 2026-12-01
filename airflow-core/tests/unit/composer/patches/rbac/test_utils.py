@@ -381,36 +381,50 @@ DSGFOd9s7iFXBW5rlqywzGHrvT5i1beYKQIDAQAB
         {("core", "auth_manager"): "airflow.composer.patches.rbac.composer_auth_manager.ComposerAuthManager"}
     )
     @mock.patch("airflow.composer.patches.rbac.utils.RBAC_USER_REGISTRATION_ROLE", "Op")
-    @mock.patch(
-        "airflow.providers.fab.auth_manager.security_manager.override.FabAirflowSecurityManagerOverride.update_user",
-        autospec=True,
-    )
-    @mock.patch(
-        "airflow.providers.fab.auth_manager.security_manager.override.FabAirflowSecurityManagerOverride.update_user_auth_stat",
-        autospec=True,
-    )
-    def test_get_or_register_user_preregistered_user(self, update_user_auth_stat_mock, update_user_mock):
+    def test_get_or_register_user_preregistered_user(self):
         app = create_app(enable_plugins=False)
         username = "".join(random.choice(string.ascii_uppercase) for _ in range(6))
         email = f"{username}@google.com"
-        # Preregister user with username=email.
-        with app.app_context():
-            preregistered_user = get_or_register_user(
-                username=email, email=email, display_username=None, google_groups=[]
-            )
-        preregistered_user_id = preregistered_user.id
+        sm = get_auth_manager().appbuilder.sm
 
+        # Preregister user with username=email (matching `airflow users create -u <email>`).
         with app.app_context():
+            preregistered_user = sm.add_user(
+                username=email,
+                first_name="First",
+                last_name="Last",
+                email=email,
+                role=sm.find_role("Admin"),
+            )
+            preregistered_user_id = preregistered_user.id
+            # Clear the session identity map to mirror preregistration happening in a separate process.
+            sm.session.expunge_all()
+
+        with (
+            app.app_context(),
+            mock.patch.object(sm, "update_user", wraps=sm.update_user) as update_user_spy,
+            mock.patch.object(
+                sm, "update_user_auth_stat", wraps=sm.update_user_auth_stat
+            ) as update_user_auth_stat_spy,
+        ):
             actual_user = get_or_register_user(
                 username=username, email=email, display_username=None, google_groups=[]
             )
 
-        update_user_mock.assert_called_with(get_auth_manager().appbuilder.sm, actual_user)
-        update_user_auth_stat_mock.assert_called_with(get_auth_manager().appbuilder.sm, actual_user)
+        update_user_spy.assert_called_with(actual_user)
+        update_user_auth_stat_spy.assert_called_once_with(actual_user)
         assert isinstance(actual_user, User)
         assert actual_user.id == preregistered_user_id
         assert actual_user.username == username
         assert actual_user.email == email
+        assert actual_user.login_count == 1
+        assert [role.name for role in actual_user.roles] == ["Admin"]
+
+        persisted_user = sm.find_user_by_username(username=username)
+        assert persisted_user is not None
+        assert persisted_user.id == preregistered_user_id
+        assert persisted_user.login_count == 1
+        assert sm.find_user_by_username(username=email) is None
 
     @conf_vars(
         {("core", "auth_manager"): "airflow.composer.patches.rbac.composer_auth_manager.ComposerAuthManager"}
